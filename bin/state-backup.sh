@@ -7,7 +7,7 @@
 #       （runbook §7）。ここで世代付きの退避と、検証付きの復元を提供する。
 #
 # 使い方:
-#   state-backup.sh backup [--keep N] [--mirror DIR] [--no-mirror] [--dry-run] [--json]
+#   state-backup.sh backup [--keep N] [--mirror DIR] [--offsite REMOTE] [--dry-run] [--json]
 #   state-backup.sh list [--json]
 #   state-backup.sh verify <file> [--json]
 #   state-backup.sh restore --from <file> [--no-safety] [--dry-run] [--json]
@@ -21,6 +21,9 @@
 #   外部コピー: --mirror DIR（または CCSU_BACKUP_MIRROR）。**別デバイス**を指定する。
 #               同一ホスト内だけではディスク障害で両方失うため。複製後に sha256 を照合し、
 #               失敗したら exit 1（ローカル退避は残す）。
+#   オフサイト: --offsite <rclone-remote:path>（または CCSU_BACKUP_OFFSITE）。別ホスト/クラウド。
+#               `rclone check` で照合し、失敗したら exit 1。未設定なら何もしない
+#               （未設定を「整備済み」と見なさない）。
 #   保持:   --keep N（既定 14 世代。0 は無限ではなく「削除しない」。複製側も同じ）
 #
 # 安全:
@@ -51,6 +54,10 @@ SB_ACTION=""
 # 同一ホスト内の退避だけではディスク障害で両方失うため、別デバイスを指定する。
 SB_MIRROR="${CCSU_BACKUP_MIRROR:-}"
 SB_NO_MIRROR=0
+# オフサイト先（別ホスト/クラウド）。rclone のリモート指定（例: r2:bucket/claudeos-state）。
+# 未設定なら何もしない。未設定を「整備済み」と見なさない。
+SB_OFFSITE="${CCSU_BACKUP_OFFSITE:-}"
+SB_NO_OFFSITE=0
 
 _usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
@@ -170,10 +177,45 @@ sb__backup() {
     fi
   fi
 
-  sb__emit_json "$(printf '{"ok":%s,"file":"%s","sha256":"%s","files":%d,"mirror":"%s"}' \
-    "$([[ "$mirror_ok" -eq 1 ]] && echo true || echo false)" \
-    "$(basename "$archive")" "$sha" "$size_ok" "${SB_MIRROR:-}")"
-  [[ "$mirror_ok" -eq 1 ]] || exit 1
+  # オフサイト（別ホスト/クラウド）。rclone 経由。未設定なら何もしない。
+  local offsite_ok=1
+  if [[ -n "$SB_OFFSITE" && "$SB_NO_OFFSITE" -eq 0 ]]; then
+    if sb__offsite_archive "$archive"; then :; else offsite_ok=0; fi
+  fi
+
+  sb__emit_json "$(printf '{"ok":%s,"file":"%s","sha256":"%s","files":%d,"mirror":"%s","offsite":"%s"}' \
+    "$([[ "$mirror_ok" -eq 1 && "$offsite_ok" -eq 1 ]] && echo true || echo false)" \
+    "$(basename "$archive")" "$sha" "$size_ok" "${SB_MIRROR:-}" "${SB_OFFSITE:-}")"
+  [[ "$mirror_ok" -eq 1 && "$offsite_ok" -eq 1 ]] || exit 1
+  return 0
+}
+
+# sb__offsite_archive <archive> — rclone で別ホスト/クラウドへ複製し、内容を照合する
+#   rclone のリモート仕様（例: r2:bucket/path, :local:/tmp/x）を受ける。
+sb__offsite_archive() {
+  local archive="$1" name dest
+  name="$(basename "$archive")"
+  if ! command -v rclone >/dev/null 2>&1; then
+    log_error "rclone がありません（オフサイト複製に必要）"
+    return 1
+  fi
+  dest="$SB_OFFSITE/$name"
+  if ! rclone copyto --quiet "$archive" "$dest" 2>/dev/null; then
+    log_error "オフサイト複製に失敗しました: $dest"
+    return 1
+  fi
+  if ! rclone copyto --quiet "$archive.sha256" "$dest.sha256" 2>/dev/null; then
+    log_error "オフサイト複製（sha256）に失敗しました: $dest.sha256"
+    return 1
+  fi
+  # 転送後に内容を照合する。rclone check はディレクトリ比較なので、
+  # アーカイブのあるディレクトリを source にして対象ファイルだけに絞る。
+  # （バックエンドがハッシュ非対応なら rclone がサイズ比較へ落ちる）
+  if ! rclone check --quiet --one-way --include "$name" "$(dirname "$archive")" "$SB_OFFSITE" 2>/dev/null; then
+    log_error "オフサイト複製の照合に失敗しました: $dest"
+    return 1
+  fi
+  log_ok "オフサイト複製しました: $dest"
   return 0
 }
 
@@ -382,6 +424,8 @@ while [[ $# -gt 0 ]]; do
     --from) sb__require_value "--from" "${2:-}"; SB_FROM="$2"; shift 2 ;;
     --mirror) sb__require_value "--mirror" "${2:-}"; SB_MIRROR="$2"; shift 2 ;;
     --no-mirror) SB_NO_MIRROR=1; shift ;;
+    --offsite) sb__require_value "--offsite" "${2:-}"; SB_OFFSITE="$2"; shift 2 ;;
+    --no-offsite) SB_NO_OFFSITE=1; shift ;;
     --dry-run) SB_DRY_RUN=1; shift ;;
     --json) SB_JSON=1; shift ;;
     --no-safety) SB_NO_SAFETY=1; shift ;;

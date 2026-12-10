@@ -200,3 +200,39 @@ newest_archive() { ls -1 "$BDIR"/claudeos-state-*.tar.gz 2>/dev/null | sort | ta
   [ "$(ls -1 "$MIRROR"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
 }
 
+
+# =========================================================
+# オフサイト（rclone）
+# =========================================================
+@test "オフサイト: --offsite で rclone 複製し照合が通る" {
+  command -v rclone >/dev/null 2>&1 || skip "rclone が無い"
+  local dst="$TEST_TEMP/offsite"
+  mkdir -p "$dst"
+  run bash "$SCRIPT" backup --offsite ":local:$dst" --json
+  [ "$status" -eq 0 ]
+  [ "$(ls -1 "$dst"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
+  [ -f "$(ls -1 "$dst"/claudeos-state-*.tar.gz | tail -1).sha256" ]
+}
+
+@test "オフサイト: rclone が無ければ exit 1（ローカル退避は残る）" {
+  command -v rclone >/dev/null 2>&1 || skip "rclone が無い"
+  # PATH から rclone を外して「無い」状態を作る
+  local oldpath="$PATH"
+  PATH="/usr/bin:/bin"
+  if command -v rclone >/dev/null 2>&1; then
+    PATH="$oldpath"; skip "rclone を隠せない環境"
+  fi
+  run bash "$SCRIPT" backup --offsite ":local:$TEST_TEMP/x"
+  PATH="$oldpath"
+  [ "$status" -eq 1 ]
+  [ "$(ls -1 "$BDIR"/claudeos-state-*.tar.gz | wc -l)" -ge 1 ]
+}
+
+@test "オフサイト: --no-offsite は複製しない" {
+  command -v rclone >/dev/null 2>&1 || skip "rclone が無い"
+  local dst="$TEST_TEMP/offsite2"
+  mkdir -p "$dst"
+  run bash "$SCRIPT" backup --offsite ":local:$dst" --no-offsite --json
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$dst" 2>/dev/null)" ]
+}

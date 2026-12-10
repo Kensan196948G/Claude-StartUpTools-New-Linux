@@ -40,6 +40,7 @@ SBT_DRY_RUN=0
 SBT_KEEP=14
 SBT_ON_CALENDAR="$DEFAULT_ON_CALENDAR"
 SBT_MIRROR="${CCSU_BACKUP_MIRROR:-}"
+SBT_OFFSITE="${CCSU_BACKUP_OFFSITE:-}"
 UNIT_DIR=""
 
 _usage() {
@@ -57,6 +58,7 @@ OPTIONS:
   --status           list-timers / systemctl show の結果を表示
   --keep <N>         保持世代数 (既定 14。0 は削除しない)
   --mirror <DIR>     外部コピー先（**別デバイス**）。指定すると毎回複製し sha256 を照合する
+  --offsite <REMOTE> オフサイト先（rclone の remote:path）。rclone check で照合する
   --on-calendar <e>  OnCalendar 式 (既定 *-*-* 03:30:00)。Persistent=true で補完実行
   --dry-run          書き込まずに unit 本文と計画を表示
   -h, --help         このヘルプ
@@ -120,6 +122,7 @@ sbt__service_body() {
   local bash_bin mirror_arg=""
   bash_bin="$(command -v bash || echo /usr/bin/bash)"
   [[ -n "$SBT_MIRROR" ]] && mirror_arg=" --mirror $SBT_MIRROR"
+  [[ -n "$SBT_OFFSITE" ]] && mirror_arg="$mirror_arg --offsite $SBT_OFFSITE"
   cat <<EOF
 [Unit]
 Description=ClaudeOS state backup (git-ignored data, keep $SBT_KEEP)
@@ -202,6 +205,12 @@ while [[ $# -gt 0 ]]; do
       sbt__require_value "--mirror" "${2:-}"
       sbt__no_control_chars "--mirror" "$2"
       SBT_MIRROR="$2"
+      shift 2
+      ;;
+    --offsite)
+      sbt__require_value "--offsite" "${2:-}"
+      sbt__no_control_chars "--offsite" "$2"
+      SBT_OFFSITE="$2"
       shift 2
       ;;
     --dry-run) SBT_DRY_RUN=1; shift ;;

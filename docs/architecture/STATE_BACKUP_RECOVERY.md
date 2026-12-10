@@ -47,6 +47,29 @@ bash bin/state-backup.sh backup --mirror /mnt/storage/dd-backups/claudeos-state 
 | 外部コピー | `/mnt/storage/dd-backups/claudeos-state`（device **2049** = `/dev/sda1`） |
 | sha256 | ローカル最新と複製最新が**一致**（12,867 bytes） |
 
+### オフサイト（別ホスト／クラウド）
+
+別ディスクでもホスト全損には耐えない。`rclone` のリモートを指定すると外部へ複製する。
+
+```bash
+bash bin/state-backup.sh backup --offsite r2:<bucket>/claudeos-state --json
+```
+
+- `rclone copyto` でアーカイブと `.sha256` を送り、`rclone check --one-way` で照合する
+- 失敗したら exit 1（ローカル退避と `--mirror` は残る）
+- `CCSU_BACKUP_OFFSITE` でも指定可。`--no-offsite` で 1 回だけ無効化
+
+**現状: 未設定（UNCONFIGURED）**。2026-12-10 の実測:
+
+| リモート | 結果 |
+|---|---|
+| `r2:`（Cloudflare R2） | `rclone lsd` が **403 AccessDenied**（バケット列挙は不可） |
+| `audit-crypt:` / `minio:` | ルート列挙は空（書き込み可否は未確認） |
+| `storage:` | ローカル領域（オフサイトではない） |
+
+→ 実オフサイト先の確定にはバケットとトークンスコープの判断が要る（費用・権限）。
+機構自体は `--offsite :local:<dir>` で検証済み（テスト 3 件・21 PASS / 1 skip）。
+
 実測（2026-12-10 13:17 JST、サンドボックスでの経路検証）:
 
 ```
@@ -109,8 +132,9 @@ bash bin/state-backup-timer.sh --unregister
 
 ## 6. 既知の制約
 
-- 外部コピーは**同一ホスト上の別ディスク**（`/dev/sda1`）である。ホスト全体の消失（火災・盗難・
-  ランサムウェア）には耐えない。**オフサイト**（別ホスト／クラウド）への複製は未整備。
+- 外部コピー（`--mirror`）は**同一ホスト上の別ディスク**（`/dev/sda1`）である。ホスト全体の消失
+  （火災・盗難・ランサムウェア）には耐えない。**オフサイト**（`--offsite`）の機構は実装済みだが、
+  2026-12-10 時点で**宛先は未設定**（`r2:` は 403、他は書き込み未確認）。
 - `config/config.json` には秘密が含まれ得るため、アーカイブは 0600、退避ディレクトリは 0700。
 - 復元はファイル単位の置き換えであり、稼働中プロセスの再起動は行わない。
   反映には `systemctl --user restart claudeos-web-startup.service` 等が別途必要（runbook 参照）。
