@@ -6,13 +6,17 @@
     "Codex-StartUpTools-New-Linux",
     "DX-Project-Portfolio-Atlas",
     "Deep-Seek-Harness-Project",
-    "HermesAgentOS-StartUpTools-Linux",
     "OpenCode-Harness",
     "_shared",
     "dsh-superagent-prototype",
     "open-design"
   ],
   "_stale": [
+    {
+      "name": "HermesAgentOS-StartUpTools-Linux",
+      "reason": "NOT_FOUND_UNDER_BASE",
+      "checked_at": "2026-12-10T03:30:00.000Z"
+    },
     {
       "name": "ArcSphere3D",
       "reason": "NOT_FOUND_UNDER_BASE",
