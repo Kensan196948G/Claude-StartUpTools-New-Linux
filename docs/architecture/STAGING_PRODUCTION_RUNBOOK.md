@@ -122,6 +122,58 @@ bin/staging-smoke-timer.sh --status
 Staging 専用（本番 unit・本番ポートは unit に書かない）。`scripts/e2e/staging-smoke.sh` を空きポート・
 一時 `CLAUDEOS_HOME` で実行するため、本番にも Staging の状態にも触れない。
 
+### 3-4. 中核サービスの定期死活監視（本番・Staging 共通）
+
+2026-11-28 の障害（下記 §7）は「unit が落ちたことを誰も見ていなかった」ことが本質だった。
+`bin/core-healthcheck.sh` で 4 unit + ttyd を検査し、timer で定期実行する。
+
+```bash
+bash bin/core-healthcheck.sh --json       # 読み取り専用。22 検査 / 失敗で exit 1
+bin/core-healthcheck-timer.sh --register  # claudeos-core-healthcheck.{service,timer}（5 分間隔）
+bin/core-healthcheck-timer.sh --status
+bin/core-healthcheck-timer.sh --unregister
+```
+
+検査内容:
+
+| # | 検査 | 判定 |
+|---|---|---|
+| 1 | unit が active/running | FAIL |
+| 2 | unit が enabled（再起動後に戻るか） | WARN |
+| 3 | ExecStart の interpreter が実在（**203/EXEC の直接原因**） | FAIL |
+| 4 | `/api/health` が 200 かつ本体が健全 | FAIL |
+| 5 | 本番 console と dashboard の commit 一致 | WARN |
+| 6 | 昇格台帳の最終行が読める | WARN |
+
+### 3-5. 自動復旧と暴走抑止（有効化済み）
+
+監視 timer は **自動復旧あり**で登録している（`--restart-if-down`）。
+
+```bash
+bin/core-healthcheck-timer.sh --register --restart-if-down
+```
+
+- 落ちている unit を timer が `systemctl --user restart` する。
+- 復帰できた場合は **WARN**（落ちていた事実は残す）で、timer 自体は成功扱い。
+- 復帰できない場合のみ **FAIL**（exit 1）。
+- 既定（フラグ無し）は読み取り専用。自動復旧を止めたいときはフラグ無しで再登録する。
+
+暴走抑止は unit 側の `StartLimitIntervalSec` / `StartLimitBurst` で行う（既定 300 秒 / 5 回）。
+未設定だと既定の 10 秒 5 回に達するまで `RestartSec=3` で回り続け、今回の 1,207 回になった。
+
+- 新規登録: `bin/web-startup-service.sh` / `bin/dashboard-service.sh` が unit に埋め込む
+  （`CCSU_START_LIMIT_INTERVAL` / `CCSU_START_LIMIT_BURST` で上書き可）。
+- 既存 unit: 次の drop-in で適用済み（再登録すれば base unit に移る）。
+  `~/.config/systemd/user/<unit>.d/50-startlimit.conf`
+
+```bash
+systemctl --user show claudeos-web-startup.service -p StartLimitIntervalUSec,StartLimitBurst --value
+# 5min / 5
+```
+
+`--json` の最終行は `{"ok":bool,"checks":N,"passed":N,"failed":N,"warnings":N,"results":[...]}`。
+状態は `$CLAUDEOS_HOME/health/core-healthcheck.json` に残る（`--no-state` で無効化）。
+
 ## 3.5 昇格前ゲート（Production の前に必ず実行）
 
 ```bash
@@ -277,3 +329,76 @@ tail -1 "$HOME/.claudeos/releases/promotions.jsonl"
 - Staging dashboard（3743）は構築済み。Staging ttyd（3744）は意図的に未構築（端末ゲートウェイは環境非依存）。
 - `scripts/e2e/staging-smoke.sh` の CI ジョブは未追加（`.github/workflows/ci.yml` の変更はセッションの self-evolution policy gate が `DEPLOY=critical` として拒否するため、人間の適用が必要）。
 - `release-promote` の昇格（`--release`）は `--no-restart` でも health 確認を行う（失敗すれば切戻す。昇格前と同じ版の場合はエラーを返すだけ）。`--rollback --no-restart` は health を確認しない。初回 bootstrap ではこの挙動を理解して使うこと。
+
+## 7. 障害記録: 2026-11-28 の本番停止（11 日間・無警告）
+
+### 7-1. 事象
+
+| 項目 | 実測 |
+|---|---|
+| 停止時刻 | 2026-11-28 19:40:10〜19:40:40 JST |
+| 影響 | `claudeos-web-startup.service` (3740) と `claude-startuptools-dashboard.service` (3737) |
+| 症状 | `Main process exited, code=exited, status=203/EXEC`、再起動カウンタ **1207**、3〜4 秒間隔で 1587 行 |
+| 最終状態 | systemd の起動上限で停止し、その後 `disable` されたまま（`UnitFileState=disabled`） |
+| 検知 | **されなかった**。監視 timer / healthcheck が存在せず、12 日後（2026-12-10）に手動点検で発見 |
+
+### 7-2. 原因
+
+1. `~/.nvm/versions/node/` が 19:43:10 に作り直されており、19:40 時点で unit の ExecStart が指す
+   `/home/kensan/.nvm/versions/node/v22.22.3/bin/node` が**一時的に存在しなかった**。
+2. その結果 203/EXEC（interpreter 不在）で起動失敗。
+3. `Restart=on-failure` + `RestartSec=3` は **StartLimit 未設定**のため既定の起動上限に達するまで回り続けた。
+4. 停止後 `disable` のままになり、**再起動しても戻らない**状態で放置された。
+
+### 7-3. 復旧手順（実際に実行した手順）
+
+```bash
+# 1. 落ちている unit と原因を確認する（203/EXEC は interpreter 不在）
+systemctl --user show claudeos-web-startup.service -p ActiveState,SubState,UnitFileState,ExecStart
+journalctl --user -u claudeos-web-startup.service -n 40 --no-pager | grep -E "code=exited|status="
+
+# 2. ExecStart の interpreter が実在するか確認する（無ければ nvm/OS 側の復旧が先）
+ls -l /home/kensan/.nvm/versions/node/v22.22.3/bin/node
+
+# 3. 成果物の整合を確認する（昇格済みの tree と一致しているか）
+bash bin/pre-promote-check.sh --release <40hex> --json
+bash scripts/release/verify-artifact.sh <40hex>
+
+# 4. 落ちている unit を enable + start する（disable のまま放置しない）
+systemctl --user enable claudeos-web-startup.service claude-startuptools-dashboard.service
+systemctl --user start  claudeos-web-startup.service claude-startuptools-dashboard.service
+
+# 5. 死活を一括確認する（22 検査）
+bash bin/core-healthcheck.sh --json
+
+# 6. 配備後スモーク（本番は 7 検査）
+bash scripts/release/post-deploy-smoke.sh --env production --json
+```
+
+### 7-4. 復旧の実測（2026-12-10 12:00 JST）
+
+| 項目 | 値 |
+|---|---|
+| 本番 artifact | `c3bc8ab9df63dd1c06e0556615b4e505bf1ae388`（tree `af8a8e3d…`、Staging と同一） |
+| `pre-promote-check` 復旧前 | `ok:false`（production health / dashboard の 2 件 FAIL） |
+| 復旧後 health | 3740 `ok:true` / 3737 `status:ok` / 3742 `ok:true` / 3743 200 / 3741 200 |
+| 公開 URL | `302` → Cloudflare Access（origin 到達） |
+| `post-deploy-smoke --env production` | **7 checks / 0 failed / 0 warnings** |
+| `core-healthcheck` | **22 PASS / 0 WARN / 0 FAIL** |
+
+### 7-5. 再発防止（この記録と同時に追加したもの）
+
+- `bin/core-healthcheck.sh` + `bin/core-healthcheck-timer.sh`（§3-4）: 死活・enabled・**interpreter 実在**を 5 分間隔で検査。
+- `lib/release-promote.sh`: 昇格時の restart 前に `systemctl --user enable` を行うようにした
+  （disabled のまま残る経路を塞ぐ）。
+- `scripts/e2e/staging-smoke.sh`: 本番が起動前から不達の場合、これまでは「不変」で PASS していた。
+  前提が欠けたまま PASS にしないよう **WARN** に変更し、JSON に `warnings` を追加した。
+
+### 7-6. 残る課題（未解決・要判断）
+
+- ~~自動復旧は未導入~~ → **2026-12-10 に有効化**（§3-5・`--restart-if-down`）。
+- ~~StartLimit 未設定~~ → **2026-12-10 に設定**（§3-5・300 秒 / 5 回。既存 unit は drop-in）。
+- **ClaudeOS 自身のバックアップ不在**。`state.json` の退避手順が無い（`POSTGRESQL_BACKUP_RECOVERY.md`
+  はプロジェクト DB 用）。
+- **自動復旧の限界**: timer は 5 分間隔なので、落ちてから最大 5 分は停止が続く。即時性が必要なら
+  `Restart=` と `StartLimit` の組み合わせで unit 側に任せる（現在は 5 回で停止する設計）。

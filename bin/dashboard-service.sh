@@ -116,6 +116,9 @@ ds__register() {
 [Unit]
 Description=ClaudeOS Dashboard (Mission Control)
 After=network.target
+# 起動失敗の暴走を止める (未設定だと既定 10 秒 5 回に達するまで再起動し続ける。runbook §7)
+StartLimitIntervalSec=${CCSU_START_LIMIT_INTERVAL:-300}
+StartLimitBurst=${CCSU_START_LIMIT_BURST:-5}
 
 [Service]
 Type=simple
