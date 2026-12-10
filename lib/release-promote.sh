@@ -404,7 +404,21 @@ rp__restart_unit() {
   rp__restart_named_unit "$RP_UNIT"
 }
 
-# rp__restart_named_unit <unit> — systemctl --user restart <unit>
+# rp__enable_named_unit <unit> — systemctl --user enable <unit>
+#   目的: 昇格した unit が disabled のままだと、再起動後に戻らない。
+#   2026-11-28 の障害では手動 enable が必要だった（promote 経路に enable が無かった）。
+#   enable できない unit (Install 節なし) は昇格自体を止めないので warn に留める。
+rp__enable_named_unit() {
+  local unit="$1" bin
+  bin="$(rp__systemctl_bin)"
+  command -v "$bin" >/dev/null 2>&1 || return 0
+  if ! "$bin" --user enable "$unit" >/dev/null 2>&1; then
+    log_warn "systemctl --user enable $unit に失敗しました（起動は継続。再起動後に自動起動しません）"
+  fi
+  return 0
+}
+
+# rp__restart_named_unit <unit> — systemctl --user enable + restart <unit>
 rp__restart_named_unit() {
   local unit="$1" bin
   bin="$(rp__systemctl_bin)"
@@ -412,6 +426,7 @@ rp__restart_named_unit() {
     log_error "systemctl が見つかりません: $bin"
     return 1
   fi
+  rp__enable_named_unit "$unit"
   "$bin" --user restart "$unit"
 }
 

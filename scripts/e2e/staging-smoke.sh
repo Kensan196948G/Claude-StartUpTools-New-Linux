@@ -39,6 +39,7 @@ PORT=""
 RELEASE_DIR=""
 CHECKS=0
 FAILURES=()
+WARNINGS=()
 TMP=""
 SERVER_PID=""
 
@@ -80,6 +81,14 @@ check_fail() {
   log "  [FAIL] $1${2:+: $2}"
 }
 
+# check_warn — 検査は成立するが前提が欠け「確認できていない」場合。
+#   PASS にすると偽陰性になる（例: 本番が起動前から不達だと「不変」が無条件に成立する）。
+check_warn() {
+  CHECKS=$((CHECKS + 1))
+  WARNINGS+=("$1${2:+: $2}")
+  log "  [WARN] $1${2:+: $2}"
+}
+
 arg_error() {
   if (( JSON )); then
     printf '{"ok":false,"error":"BAD_ARGS","message":"%s"}\n' "$1"
@@ -91,11 +100,17 @@ arg_error() {
 
 finalize() {
   local failed=${#FAILURES[@]}
+  local warned=${#WARNINGS[@]}
   if (( failed == 0 )); then
     log ""
-    log "== staging-smoke: PASS ($CHECKS checks, port=$PORT) =="
+    log "== staging-smoke: PASS ($CHECKS checks / $warned warn, port=$PORT) =="
+    if (( warned > 0 )); then
+      local w
+      for w in "${WARNINGS[@]}"; do log "  - WARN: $w"; done
+    fi
     if (( JSON )); then
-      printf '{"ok":true,"port":%s,"checks":%d,"failed":0}\n' "$PORT" "$CHECKS"
+      printf '{"ok":true,"port":%s,"checks":%d,"failed":0,"warnings":%d}\n' \
+        "$PORT" "$CHECKS" "$warned"
     fi
     exit 0
   fi
@@ -106,7 +121,8 @@ finalize() {
   if (( JSON )); then
     local arr
     arr="$(printf '%s\n' "${FAILURES[@]}" | jq -R . | jq -s -c .)"
-    printf '{"ok":false,"failed":%d,"failures":%s}\n' "$failed" "$arr"
+    printf '{"ok":false,"failed":%d,"warnings":%d,"failures":%s}\n' \
+      "$failed" "$warned" "$arr"
   fi
   exit 1
 }
@@ -451,11 +467,17 @@ fi
 # ---------------------------------------------------------------------------
 
 PROD_AFTER="$(prod_health)"
-if [[ "$PROD_BEFORE" == "$PROD_AFTER" ]]; then
-  check_pass "本番 3740 の health は起動前後で不変 (${PROD_BEFORE:-unreachable})"
-else
+PROD_BEFORE_CODE="${PROD_BEFORE##*|}"
+PROD_AFTER_CODE="${PROD_AFTER##*|}"
+if [[ "$PROD_BEFORE" != "$PROD_AFTER" ]]; then
   check_fail "本番 3740 の health が変化した" \
     "before=${PROD_BEFORE:-unreachable} after=${PROD_AFTER:-unreachable}"
+elif [[ "$PROD_BEFORE_CODE" == "200" ]]; then
+  check_pass "本番 3740 の health は起動前後で不変 (code=200)"
+else
+  # 起動前から不達なら「不変」は無条件に成立する。PASS にすると偽陰性になる。
+  check_warn "本番 3740 が起動前から不達のため、不汚染を確認できない" \
+    "code=${PROD_BEFORE_CODE:-unreachable}"
 fi
 
 finalize
