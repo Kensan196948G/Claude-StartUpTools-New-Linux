@@ -83,6 +83,18 @@ teardown() { _bats_common_teardown; }
   [[ "$output" == *"改行"* ]]
 }
 
+@test "--mirror が ExecStart に反映される（別デバイスへの複製）" {
+  run bash "$SCRIPT" --register --mirror /mnt/storage/dd-backups/claudeos-state
+  [ "$status" -eq 0 ]
+  grep -E '^ExecStart=' "$SVC" | grep -q -- "--mirror /mnt/storage/dd-backups/claudeos-state"
+}
+
+@test "--mirror を指定しなければ ExecStart に含まれない" {
+  run bash "$SCRIPT" --register
+  [ "$status" -eq 0 ]
+  ! grep -E '^ExecStart=' "$SVC" | grep -q -- "--mirror"
+}
+
 @test "--on-calendar を指定すると timer に反映される" {
   run bash "$SCRIPT" --register --on-calendar '*-*-* 04:00:00'
   [ "$status" -eq 0 ]

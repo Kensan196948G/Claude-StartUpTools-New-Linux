@@ -25,6 +25,27 @@ bash bin/state-backup.sh list            # 新しい順・鮮度・sha256 先頭
 - アーカイブ内は **連番ファイル + `manifest.json`**。絶対パスを持たない（復元時の path traversal を排除）
 - `--keep N` で保持世代（既定 14 / `0` は削除しない）
 
+### 外部コピー（別デバイス）
+
+同一ホスト内の退避だけでは、ディスク障害で両方失う。**別デバイス**を指定して複製する。
+
+```bash
+bash bin/state-backup.sh backup --mirror /mnt/storage/dd-backups/claudeos-state --json
+```
+
+- 複製後に**複製側を読み直して sha256 を照合**する（コピー中の破損を検出）
+- 複製に失敗したら **exit 1**（ローカル退避は残す＝可視化する）
+- 保持世代は複製側にも同じ `--keep` を適用
+- `CCSU_BACKUP_MIRROR` 環境変数でも指定できる。`--no-mirror` で 1 回だけ無効化
+
+実測（2026-12-10 13:45 JST）:
+
+| 項目 | 値 |
+|---|---|
+| ローカル | `/home/kensan/.claudeos/backups/state`（device 66306） |
+| 外部コピー | `/mnt/storage/dd-backups/claudeos-state`（device **2049** = `/dev/sda1`） |
+| sha256 | ローカル最新と複製最新が**一致**（12,867 bytes） |
+
 実測（2026-12-10 13:17 JST、サンドボックスでの経路検証）:
 
 ```
@@ -62,7 +83,7 @@ bash bin/state-backup.sh restore --from <archive.tar.gz> [--dry-run] [--no-safet
 ## 4. 定期実行（systemd --user timer）
 
 ```bash
-bash bin/state-backup-timer.sh --register            # 日次 03:30 / keep=14
+bash bin/state-backup-timer.sh --register --mirror /mnt/storage/dd-backups/claudeos-state
 bash bin/state-backup-timer.sh --status
 bash bin/state-backup-timer.sh --unregister
 ```
@@ -70,8 +91,11 @@ bash bin/state-backup-timer.sh --unregister
 生成 unit: `claudeos-state-backup.service` / `claudeos-state-backup.timer`
 
 - `Persistent=true` のため、停止していた日の分は起動後に 1 回補完される
-- 実行するのは `bin/state-backup.sh backup --keep N --json` のみ（読み取り元は既存ファイル）
+- 実行するのは `bin/state-backup.sh backup --keep N --json [--mirror DIR]` のみ（読み取り元は既存ファイル）
 - unit の `ExecStart` が `state-backup.sh backup` を呼ぶことを生成時に自己検査する
+- 現在の本機の設定（2026-12-10 実測）:
+  `ExecStart=... state-backup.sh backup --keep 14 --json --mirror /mnt/storage/dd-backups/claudeos-state`
+  次回 2026-12-11 03:30 / timer active・enabled
 
 ## 5. 障害時の判断
 
@@ -84,7 +108,8 @@ bash bin/state-backup-timer.sh --unregister
 
 ## 6. 既知の制約
 
-- 退避は**同一ホスト上**。ディスク障害では両方失われる。外部退避（別ディスク・別ホスト）は未整備。
+- 外部コピーは**同一ホスト上の別ディスク**（`/dev/sda1`）である。ホスト全体の消失（火災・盗難・
+  ランサムウェア）には耐えない。**オフサイト**（別ホスト／クラウド）への複製は未整備。
 - `config/config.json` には秘密が含まれ得るため、アーカイブは 0600、退避ディレクトリは 0700。
 - 復元はファイル単位の置き換えであり、稼働中プロセスの再起動は行わない。
   反映には `systemctl --user restart claudeos-web-startup.service` 等が別途必要（runbook 参照）。

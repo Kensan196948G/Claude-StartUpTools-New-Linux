@@ -39,6 +39,7 @@ SBT_ACTION=""
 SBT_DRY_RUN=0
 SBT_KEEP=14
 SBT_ON_CALENDAR="$DEFAULT_ON_CALENDAR"
+SBT_MIRROR="${CCSU_BACKUP_MIRROR:-}"
 UNIT_DIR=""
 
 _usage() {
@@ -46,7 +47,7 @@ _usage() {
 state-backup-timer.sh — ClaudeOS の Git 管理外データの定期退避 (systemd --user timer)
 
 USAGE:
-  bin/state-backup-timer.sh --register [--keep N] [--on-calendar "<expr>"] [--dry-run]
+  bin/state-backup-timer.sh --register [--keep N] [--mirror DIR] [--on-calendar "<expr>"] [--dry-run]
   bin/state-backup-timer.sh --unregister [--dry-run]
   bin/state-backup-timer.sh --status
 
@@ -55,6 +56,7 @@ OPTIONS:
   --unregister       disable --now して unit を削除
   --status           list-timers / systemctl show の結果を表示
   --keep <N>         保持世代数 (既定 14。0 は削除しない)
+  --mirror <DIR>     外部コピー先（**別デバイス**）。指定すると毎回複製し sha256 を照合する
   --on-calendar <e>  OnCalendar 式 (既定 *-*-* 03:30:00)。Persistent=true で補完実行
   --dry-run          書き込まずに unit 本文と計画を表示
   -h, --help         このヘルプ
@@ -115,8 +117,9 @@ sbt__resolve_unit_dir() {
 
 # sbt__service_body
 sbt__service_body() {
-  local bash_bin
+  local bash_bin mirror_arg=""
   bash_bin="$(command -v bash || echo /usr/bin/bash)"
+  [[ -n "$SBT_MIRROR" ]] && mirror_arg=" --mirror $SBT_MIRROR"
   cat <<EOF
 [Unit]
 Description=ClaudeOS state backup (git-ignored data, keep $SBT_KEEP)
@@ -126,7 +129,7 @@ After=network.target
 [Service]
 Type=oneshot
 WorkingDirectory=$CCSU_ROOT
-ExecStart=$bash_bin $CCSU_ROOT/bin/state-backup.sh backup --keep $SBT_KEEP --json
+ExecStart=$bash_bin $CCSU_ROOT/bin/state-backup.sh backup --keep $SBT_KEEP --json$mirror_arg
 NoNewPrivileges=yes
 PrivateTmp=yes
 TimeoutStartSec=300
@@ -193,6 +196,12 @@ while [[ $# -gt 0 ]]; do
       sbt__require_value "--on-calendar" "${2:-}"
       sbt__validate_on_calendar "$2"
       SBT_ON_CALENDAR="$2"
+      shift 2
+      ;;
+    --mirror)
+      sbt__require_value "--mirror" "${2:-}"
+      sbt__no_control_chars "--mirror" "$2"
+      SBT_MIRROR="$2"
       shift 2
       ;;
     --dry-run) SBT_DRY_RUN=1; shift ;;

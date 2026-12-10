@@ -159,3 +159,44 @@ newest_archive() { ls -1 "$BDIR"/claudeos-state-*.tar.gz 2>/dev/null | sort | ta
   bash "$SCRIPT" backup --keep 1 >/dev/null 2>&1
   [ "$(ls -1 "$BDIR"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
 }
+
+# =========================================================
+# 外部コピー（別デバイス）
+# =========================================================
+@test "外部コピー: --mirror で複製し、sha256 が一致する" {
+  MIRROR="$TEST_TEMP/mirror"
+  mkdir -p "$MIRROR"
+  run bash "$SCRIPT" backup --mirror "$MIRROR" --json
+  [ "$status" -eq 0 ]
+  [ "$(ls -1 "$MIRROR"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
+  local a m
+  a="$(newest_archive)"
+  m="$(ls -1 "$MIRROR"/claudeos-state-*.tar.gz | tail -1)"
+  [ "$(sha256sum "$a" | awk '{print $1}')" = "$(sha256sum "$m" | awk '{print $1}')" ]
+  [ -f "$m.sha256" ]
+}
+
+@test "外部コピー: 複製先が無ければ exit 1（ローカル退避は残る）" {
+  run bash "$SCRIPT" backup --mirror "$TEST_TEMP/no-such-dir"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"外部コピー先がありません"* ]]
+  [ "$(ls -1 "$BDIR"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
+}
+
+@test "外部コピー: --no-mirror は複製しない" {
+  MIRROR="$TEST_TEMP/mirror2"
+  mkdir -p "$MIRROR"
+  run bash "$SCRIPT" backup --mirror "$MIRROR" --no-mirror --json
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$MIRROR" 2>/dev/null)" ]
+}
+
+@test "外部コピー: 保持世代は複製側にも適用される" {
+  MIRROR="$TEST_TEMP/mirror3"
+  mkdir -p "$MIRROR"
+  bash "$SCRIPT" backup --keep 1 --mirror "$MIRROR" >/dev/null 2>&1
+  sleep 1
+  bash "$SCRIPT" backup --keep 1 --mirror "$MIRROR" >/dev/null 2>&1
+  [ "$(ls -1 "$MIRROR"/claudeos-state-*.tar.gz | wc -l)" -eq 1 ]
+}
+

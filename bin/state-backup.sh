@@ -7,7 +7,7 @@
 #       （runbook §7）。ここで世代付きの退避と、検証付きの復元を提供する。
 #
 # 使い方:
-#   state-backup.sh backup [--keep N] [--dry-run] [--json]
+#   state-backup.sh backup [--keep N] [--mirror DIR] [--no-mirror] [--dry-run] [--json]
 #   state-backup.sh list [--json]
 #   state-backup.sh verify <file> [--json]
 #   state-backup.sh restore --from <file> [--no-safety] [--dry-run] [--json]
@@ -18,7 +18,10 @@
 #   restore   検証してから復元する。既定で復元前の現状を自動退避する（--no-safety で省略）
 #
 #   退避先: $CLAUDEOS_HOME/backups/state/claudeos-state-<UTC>.tar.gz
-#   保持:   --keep N（既定 14 世代。0 は無限ではなく「削除しない」）
+#   外部コピー: --mirror DIR（または CCSU_BACKUP_MIRROR）。**別デバイス**を指定する。
+#               同一ホスト内だけではディスク障害で両方失うため。複製後に sha256 を照合し、
+#               失敗したら exit 1（ローカル退避は残す）。
+#   保持:   --keep N（既定 14 世代。0 は無限ではなく「削除しない」。複製側も同じ）
 #
 # 安全:
 #   - アーカイブ内は連番ファイル + manifest.json で、**絶対パスを持たない**
@@ -44,6 +47,10 @@ SB_DRY_RUN=0
 SB_NO_SAFETY=0
 SB_FROM=""
 SB_ACTION=""
+# 外部コピー先（別ディスク/別ホスト）。未設定なら複製しない。
+# 同一ホスト内の退避だけではディスク障害で両方失うため、別デバイスを指定する。
+SB_MIRROR="${CCSU_BACKUP_MIRROR:-}"
+SB_NO_MIRROR=0
 
 _usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
@@ -151,8 +158,67 @@ sb__backup() {
   sb__prune
 
   log_ok "退避しました: $archive（$size_ok ファイル / sha256=${sha:0:12}…）"
-  sb__emit_json "$(printf '{"ok":true,"file":"%s","sha256":"%s","files":%d}' \
-    "$(basename "$archive")" "$sha" "$size_ok")"
+
+  # 外部コピー（別ディスク/別ホスト）。失敗してもローカル退避は残すが、exit 1 で可視化する。
+  local mirror_ok=1 mirror_file=""
+  if [[ -n "$SB_MIRROR" && "$SB_NO_MIRROR" -eq 0 ]]; then
+    if sb__mirror_archive "$archive" "$sha"; then
+      mirror_file="$(basename "$archive")"
+    else
+      mirror_ok=0
+    fi
+  fi
+
+  sb__emit_json "$(printf '{"ok":%s,"file":"%s","sha256":"%s","files":%d,"mirror":"%s"}' \
+    "$([[ "$mirror_ok" -eq 1 ]] && echo true || echo false)" \
+    "$(basename "$archive")" "$sha" "$size_ok" "${SB_MIRROR:-}")"
+  [[ "$mirror_ok" -eq 1 ]] || exit 1
+  return 0
+}
+
+# sb__mirror_archive <archive> <sha256> — 別デバイスへ複製し、複製側の sha256 を照合する
+sb__mirror_archive() {
+  local archive="$1" sha="$2" dest tmp
+  if [[ ! -d "$SB_MIRROR" ]]; then
+    log_error "外部コピー先がありません: $SB_MIRROR"
+    return 1
+  fi
+  if [[ ! -w "$SB_MIRROR" ]]; then
+    log_error "外部コピー先に書き込めません: $SB_MIRROR"
+    return 1
+  fi
+  dest="$SB_MIRROR/$(basename "$archive")"
+  tmp="$dest.tmp.$$"
+  if ! cp "$archive" "$tmp" 2>/dev/null; then
+    log_error "外部コピーに失敗しました: $dest"
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  # 複製側を読み直して照合する（コピー中の破損を検出する）
+  if [[ "$(sb__sha256 "$tmp")" != "$sha" ]]; then
+    log_error "外部コピーの sha256 が一致しません: $dest"
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  mv -f "$tmp" "$dest"
+  chmod 600 "$dest" 2>/dev/null || true
+  printf '%s  %s\n' "$sha" "$(basename "$archive")" >"$dest.sha256"
+  chmod 600 "$dest.sha256" 2>/dev/null || true
+  log_ok "外部コピーしました: $dest"
+  sb__mirror_prune "$SB_MIRROR"
+  return 0
+}
+
+# sb__mirror_prune <dir> — 複製側も同じ保持世代で刈る
+sb__mirror_prune() {
+  local dir="$1" keep="$SB_KEEP" files=() old
+  [[ "$keep" -eq 0 ]] && return 0
+  mapfile -t files < <(find "$dir" -maxdepth 1 -name 'claudeos-state-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null |
+    sort -rn | awk '{print $2}')
+  [[ "${#files[@]}" -le "$keep" ]] && return 0
+  for old in "${files[@]:$keep}"; do
+    rm -f "$old" "$old.sha256"
+  done
 }
 
 # sb__prune — 保持世代を超えた古い退避を消す（--keep 0 は削除しない）
@@ -313,6 +379,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep) sb__require_value "--keep" "${2:-}"; SB_KEEP="$2"; shift 2 ;;
     --from) sb__require_value "--from" "${2:-}"; SB_FROM="$2"; shift 2 ;;
+    --mirror) sb__require_value "--mirror" "${2:-}"; SB_MIRROR="$2"; shift 2 ;;
+    --no-mirror) SB_NO_MIRROR=1; shift ;;
     --dry-run) SB_DRY_RUN=1; shift ;;
     --json) SB_JSON=1; shift ;;
     --no-safety) SB_NO_SAFETY=1; shift ;;
