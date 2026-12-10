@@ -124,3 +124,18 @@ teardown() { _bats_common_teardown; }
   [ "$status" -eq 1 ]
   [[ "$output" == *"失敗"* ]]
 }
+
+@test "--restart-if-down を付けると ExecStart に反映される（自動復旧）" {
+  run bash "$SCRIPT" --register --restart-if-down
+  [ "$status" -eq 0 ]
+  grep -E '^ExecStart=' "$SVC" | grep -q -- "--restart-if-down"
+  grep -q 'with auto-restart' "$SVC"
+}
+
+@test "既定（--restart-if-down なし）では自動復旧しない" {
+  run bash "$SCRIPT" --register
+  [ "$status" -eq 0 ]
+  ! grep -E '^ExecStart=' "$SVC" | grep -q -- "--restart-if-down"
+  grep -q 'no auto-restart' "$SVC"
+}
+

@@ -156,6 +156,10 @@ sandbox_home() {
 Description=ClaudeOS Web Startup Console (bin/menu.sh の Web 版)
 Documentation=file:$REPO_ROOT/docs/architecture/WEB_STARTUP_TOOL.md
 After=network.target
+# 起動失敗の暴走を止める。未設定だと既定 (10 秒 5 回) に達するまで RestartSec=3 で回り続ける。
+# 2026-11-28 の障害では node 実体の一時消失により 1,207 回再起動した (runbook §7)。
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

@@ -58,6 +58,11 @@ WS_PORT="${WEB_STARTUP_PORT:-}"
 WS_ACTION=""
 WS_DRY_RUN=0
 
+# 起動失敗の暴走抑止 ([Unit] の StartLimit*)。既定は 300 秒に 5 回。
+# 0 を指定すると systemd 既定へ戻る (無制限にはならない)。
+WS_START_LIMIT_INTERVAL="${CCSU_START_LIMIT_INTERVAL:-300}"
+WS_START_LIMIT_BURST="${CCSU_START_LIMIT_BURST:-5}"
+
 # --- 解決後の実効値 (ws_svc__resolve が埋める) ---
 UNIT=""
 UNIT_PATH=""
@@ -188,6 +193,10 @@ ws_svc__unit_body() {
 Description=ClaudeOS Web Startup Console (bin/menu.sh の Web 版)
 Documentation=file:$ROOT/docs/architecture/WEB_STARTUP_TOOL.md
 After=network.target
+# 起動失敗の暴走を止める。未設定だと既定 (10 秒 5 回) に達するまで RestartSec=3 で回り続ける。
+# 2026-11-28 の障害では node 実体の一時消失により 1,207 回再起動した (runbook §7)。
+StartLimitIntervalSec=$WS_START_LIMIT_INTERVAL
+StartLimitBurst=$WS_START_LIMIT_BURST
 
 [Service]
 Type=simple

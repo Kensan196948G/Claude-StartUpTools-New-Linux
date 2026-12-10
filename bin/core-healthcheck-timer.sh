@@ -42,6 +42,7 @@ CHT_DRY_RUN=0
 CHT_INTERVAL="$DEFAULT_INTERVAL"
 CHT_ON_CALENDAR=""
 CHT_ON_CALENDAR_SET=0
+CHT_RESTART_IF_DOWN=0
 UNIT_DIR=""
 
 _usage() {
@@ -49,7 +50,8 @@ _usage() {
 core-healthcheck-timer.sh — ClaudeOS 中核サービスの定期死活監視 (systemd --user timer)
 
 USAGE:
-  bin/core-healthcheck-timer.sh --register [--interval 5min] [--on-calendar "<expr>"] [--dry-run]
+  bin/core-healthcheck-timer.sh --register [--interval 5min] [--on-calendar "<expr>"]
+                                          [--restart-if-down] [--dry-run]
   bin/core-healthcheck-timer.sh --unregister [--dry-run]
   bin/core-healthcheck-timer.sh --status
 
@@ -59,6 +61,7 @@ OPTIONS:
   --status           list-timers / systemctl show の結果を表示
   --interval <d>     実行間隔 (5min / 10min / 15min / 30min / 1h。既定 5min)
   --on-calendar <e>  OnUnitActiveSec の代わりに OnCalendar 式で指定する
+  --restart-if-down  落ちている unit を自動で再起動する（**既定は無効＝読み取り専用**）
   --dry-run          書き込まずに unit 本文と計画を表示
   -h, --help         このヘルプ
 
@@ -131,26 +134,34 @@ cht__resolve_unit_dir() {
 
 # cht__notice_body — 監視の限界を unit に残す（過信防止）
 cht__notice_body() {
-  cat <<'NOTE'
-# この unit は「落ちていること」を記録するだけで、自動では復旧しない。
-# 自動再起動を有効にする場合は ExecStart に --restart-if-down を足す（本番影響を理解してから）。
+  if [[ "$CHT_RESTART_IF_DOWN" -eq 1 ]]; then
+    cat <<'NOTE'
+# 自動再起動が有効 (--restart-if-down)。落ちている unit はこの timer が起こす。
+# 起動失敗が続く場合は unit 側の StartLimitIntervalSec/Burst で回数が抑止される。
 NOTE
+  else
+    cat <<'NOTE'
+# この unit は「落ちていること」を記録するだけで、自動では復旧しない。
+# 自動再起動を有効にする場合は --restart-if-down を付けて再登録する。
+NOTE
+  fi
 }
 
 # cht__service_body — service unit の本文
 cht__service_body() {
-  local bash_bin
+  local bash_bin restart_flag=""
   bash_bin="$(command -v bash || echo /usr/bin/bash)"
+  [[ "$CHT_RESTART_IF_DOWN" -eq 1 ]] && restart_flag=" --restart-if-down"
   cat <<EOF
 [Unit]
-Description=ClaudeOS core services health check (read-only, no auto-restart)
+Description=ClaudeOS core services health check$( [[ "$CHT_RESTART_IF_DOWN" -eq 1 ]] && printf ' (with auto-restart)' || printf ' (read-only, no auto-restart)' )
 Documentation=file:$CCSU_ROOT/docs/architecture/STAGING_PRODUCTION_RUNBOOK.md
 After=network.target
 
 [Service]
 Type=oneshot
 WorkingDirectory=$CCSU_ROOT
-ExecStart=$bash_bin $CCSU_ROOT/bin/core-healthcheck.sh --json
+ExecStart=$bash_bin $CCSU_ROOT/bin/core-healthcheck.sh --json$restart_flag
 NoNewPrivileges=yes
 PrivateTmp=yes
 TimeoutStartSec=60
@@ -181,12 +192,18 @@ WantedBy=timers.target
 EOF
 }
 
-# cht__assert_no_restart — 既定で本番を再起動しないことを自己検査
-cht__assert_no_restart() {
-  local body="$1"
-  if printf '%s\n' "$body" | grep -q -- "--restart-if-down"; then
-    # 注意書きのコメント行だけは許す（ExecStart 行に混ざっていないこと）
-    if printf '%s\n' "$body" | grep -E '^ExecStart=' | grep -q -- "--restart-if-down"; then
+# cht__assert_restart_flag — ExecStart の --restart-if-down が指定と一致することを自己検査
+#   既定（フラグ無し）で自動再起動が混ざるのを防ぐ。指定時は必ず入っていることも確認する。
+cht__assert_restart_flag() {
+  local body="$1" exec_line
+  exec_line="$(printf '%s\n' "$body" | grep -E '^ExecStart=' || true)"
+  if [[ "$CHT_RESTART_IF_DOWN" -eq 1 ]]; then
+    if [[ "$exec_line" != *"--restart-if-down"* ]]; then
+      log_error "--restart-if-down を指定したのに ExecStart に入っていません"
+      exit 1
+    fi
+  else
+    if [[ "$exec_line" == *"--restart-if-down"* ]]; then
       log_error "ExecStart に --restart-if-down が入っています（既定は読み取り専用）"
       exit 1
     fi
@@ -227,6 +244,7 @@ while [[ $# -gt 0 ]]; do
       CHT_ON_CALENDAR_SET=1
       shift 2
       ;;
+    --restart-if-down) CHT_RESTART_IF_DOWN=1; shift ;;
     --dry-run) CHT_DRY_RUN=1; shift ;;
     -h | --help) _usage; exit 0 ;;
     *)
@@ -286,7 +304,7 @@ fi
 # ------------------------------------------------------------
 SERVICE_BODY="$(cht__service_body)"
 TIMER_BODY="$(cht__timer_body)"
-cht__assert_no_restart "$SERVICE_BODY"
+cht__assert_restart_flag "$SERVICE_BODY"
 
 if [[ "$CHT_DRY_RUN" -eq 1 ]]; then
   log_info "dry-run: systemd への書き込みは行いません"
@@ -310,5 +328,9 @@ if ! "$SYSTEMCTL" --user enable --now "$UNIT_TIMER"; then
   exit 1
 fi
 
-log_ok "登録しました: $UNIT_TIMER（OnUnitActiveSec=$CHT_INTERVAL / 既定は読み取り専用）"
+if [[ "$CHT_RESTART_IF_DOWN" -eq 1 ]]; then
+  log_ok "登録しました: $UNIT_TIMER（OnUnitActiveSec=$CHT_INTERVAL / 自動再起動あり）"
+else
+  log_ok "登録しました: $UNIT_TIMER（OnUnitActiveSec=$CHT_INTERVAL / 読み取り専用）"
+fi
 exit 0
