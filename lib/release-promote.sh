@@ -639,6 +639,12 @@ rp__rotate_promotions() {
 #   1 行 < 4KB の追記は Linux 上で原子的 (O_APPEND)。
 rp__append_promotion() {
   local result="$1" line file rot_rc=0
+  # promote-production.sh の手順 (2) は symlink の事前準備で、同じ昇格を手順 (4) が記録する。
+  # 二重に PROMOTED を残さないため、手順 (2) だけが内部の環境変数で省く。ROLLED_BACK は常に記録する。
+  # 変数が export されたまま直接実行しても欠けないよう、--no-restart の事前準備に限る。
+  if [[ "$result" == "PROMOTED" && "${CCSU_PROMOTE_SKIP_PROMOTED_LEDGER:-}" == "1" ]] && (( ${RP_NO_RESTART:-0} )); then
+    return 0
+  fi
   file="$(rp__releases_dir)/promotions.jsonl"
   mkdir -p -- "$(rp__releases_dir)" || return 1
 
@@ -785,6 +791,12 @@ rp__promote() {
 
   # (6) /api/health が ok:true になるまで最大 RP_HEALTH_TIMEOUT 秒
   if ! rp__wait_health "$RP_PORT"; then
+    if [[ -n "$RP_CURRENT_REL" && "$RP_CURRENT_REL" == "$rel_target" ]]; then
+      # 切り戻し先が昇格対象と同じ版: 戻すものが無いので、戻したとは記録しない
+      rp__fail HEALTH_CHECK_FAILED \
+        "health (http://127.0.0.1:$RP_PORT/api/health) が ok:true になりませんでした。昇格前と同じ版のため切り戻しはしていません"
+      return 1
+    fi
     # (7) 自動ロールバック: symlink を戻して再 restart
     RP_RESULT="ROLLED_BACK"
     rp__rollback_after_failure "$link" "$RP_CURRENT_REL"
@@ -908,12 +920,12 @@ rp__rollback() {
     fi
   fi
 
-  if ! rp__wait_health "$RP_PORT"; then
+  # --no-restart では稼働中のプロセスは変わらないため、health は戻し先を測れない (戻し先を取り消さない)。
+  # 呼び出し側が restart と health 確認を行う。
+  if (( ! RP_NO_RESTART )) && ! rp__wait_health "$RP_PORT"; then
     # rollback 先も健全でない → rollback 前の状態へ戻す (壊れたまま放置しない)
     rp__restore_link "$link" "$cur_rel" || log_error "symlink の切り戻しに失敗: $link"
-    if (( ! RP_NO_RESTART )); then
-      rp__restart_unit || log_error "切り戻し後の restart に失敗: $RP_UNIT"
-    fi
+    rp__restart_unit || log_error "切り戻し後の restart に失敗: $RP_UNIT"
     if [[ -n "$cur_rel" ]]; then
       rp__write_previous "$RP_ENV" "$prev" || log_warn "previous の更新に失敗"
     fi

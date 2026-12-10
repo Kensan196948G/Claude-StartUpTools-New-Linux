@@ -31,14 +31,14 @@
 #   (5) scripts/release/post-deploy-smoke.sh --env production --json
 #
 # 自動復旧: (3)〜(5) のいずれかが失敗したら
-#   unit をバックアップから戻す → 成果物 symlink を release-promote --rollback で戻す（previous がある場合）
+#   unit をバックアップから戻す → 成果物 symlink と production-previous を昇格前の状態へ戻す
+#     （昇格前に symlink が無い初回昇格では削除し、新 artifact を指したままにしない）
 #   → systemctl --user daemon-reload → restart → health(3740) 200 + ok:true を確認
-#   → dashboard の drop-in を削除し restart（(3d) を実行していた場合）→ 3737 health status=ok を確認
-#     （previous が無い初回昇格では release-promote --rollback が NO_PREVIOUS を返すため、
-#       production-current symlink を削除して新 artifact を指したままにしない）
-#   → promotions.jsonl に result=ROLLED_BACK を追記
+#   → dashboard の drop-in を昇格前の状態へ戻し restart → 3737 health status=ok を確認
+#   → promotions.jsonl に result=ROLLED_BACK を追記（復旧も失敗した場合は result=ROLLBACK_FAILED）
 # 中断: (1) 完了〜(5) 完了までの INT/TERM/HUP は自動復旧を実行して exit 1（復旧失敗は 4）。
-#       正常終了・中止時はトラップを解除する。
+#       正常終了・中止時はトラップを解除する。復旧中の INT/TERM/HUP は無視する。
+#       unit を戻せない場合はコンソールを restart しない。失敗は rollback_errors にすべて残す。
 # 二重実行防止: <home>/releases/.promote-production.lock を flock で排他取得できない場合は
 #       exit 2 で中止する（何も変更しない）。
 
@@ -60,9 +60,15 @@
 #   CCSU_SYSTEMD_UNIT_DIR          unit / drop-in のディレクトリ（既定 unit path の dirname）
 #   CCSU_PROMOTE_NODE_BIN          drop-in の ExecStart に書く node（未指定なら現行 dashboard unit の ExecStart から抽出 → command -v node）
 #   CCSU_PROMOTE_DASHBOARD_HEALTH_TIMEOUT  3737 health の待ち（既定 10 秒）
+#
+# 内部用（利用者は設定しない。起動時に unset し、手順 (2) だけがオーケストレータから付ける）:
+#   CCSU_PROMOTE_SKIP_PROMOTED_LEDGER  1 なら release-promote.sh --no-restart が PROMOTED を台帳に書かない
 # ============================================================
 
 set -euo pipefail
+# 台帳の PROMOTED 省略指定は、手順 (2) だけにオーケストレータが付ける内部用の指定。
+# 外部から継承すると手順 (4) の PROMOTED まで省かれ、昇格の記録が 0 行になるため、ここで必ず消す。
+unset CCSU_PROMOTE_SKIP_PROMOTED_LEDGER
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/common.sh
 source "$SCRIPT_DIR/../lib/common.sh"
@@ -98,6 +104,12 @@ PP_HEALTH_INTERVAL="${CCSU_PROMOTE_HEALTH_INTERVAL:-1}"
 
 PP_RESULT=""
 PP_FAILED_STEP=""
+PP_PRE_LINK=""            # 昇格前の production-current の target (無ければ空)
+PP_PRE_PREVIOUS=""        # 昇格前の production-previous の内容
+PP_PRE_PREVIOUS_EXISTS=0
+PP_PRE_DROPIN_BACKUP=""   # 昇格前からある dashboard drop-in の控え (無ければ空)
+PP_ROLLBACK_ERRORS=()    # 自動復旧中に失敗した項目 (後の失敗で上書きせず、すべて残す)
+PP_FIRST_FAILED_STEP=""   # 復旧前の最初の失敗手順 (復旧中の失敗で上書きされるため台帳用に退避)
 PP_REASON=""
 PP_ROLLED_BACK="false"
 PP_BACKUP_SHA_AFTER=""
@@ -276,10 +288,18 @@ pp__disarm_trap() {
   trap - INT TERM HUP
 }
 
+# pp__shield_trap — 復旧中の INT/TERM/HUP を無視する (途中で終了すると版と設定が中途半端に残る)
+#   子プロセスも無視を引き継ぐ。止める必要がある場合は SIGKILL を使う。
+pp__shield_trap() {
+  PP_TRAP_ARMED=0
+  # PIPE も無視する (出力先の tee などが Ctrl-C で終了しても復旧を止めない)
+  trap '' INT TERM HUP PIPE
+}
+
 # pp__on_signal <SIG> — (1) 完了〜(5) 完了までの INT/TERM/HUP で自動復旧 (H2)
 pp__on_signal() {
   local sig="$1"
-  pp__disarm_trap
+  pp__shield_trap
   PP_FAILED_STEP="signal-$sig"
   PP_REASON="シグナル $sig により中断されました"
   pp__log ""
@@ -289,6 +309,7 @@ pp__on_signal() {
     if (( PP_JSON )); then pp__json_line "false" "ROLLED_BACK" "$PP_REASON"; fi
     exit 1
   fi
+  pp__record_rollback "ROLLBACK_FAILED"
   pp__log "== 自動復旧に失敗しました。人手で §5 を実行してください: $PP_REASON =="
   if (( PP_JSON )); then pp__json_line "false" "ROLLBACK_FAILED" "$PP_REASON"; fi
   exit 4
@@ -302,40 +323,116 @@ pp__arm_trap() {
   trap 'pp__on_signal HUP' HUP
 }
 
-# pp__artifact_rollback — 成果物 symlink を戻す。(H1) previous 不在なら symlink を削除する
-#   0: 戻せた（ROLLED_BACK）または初回昇格として削除できた（NO_PREVIOUS_REMOVED）
-#   1: 削除に失敗（復旧失敗として扱う）
-pp__artifact_rollback() {
-  local out="" rc=0 current
-  out="$(bash "$(pp__bin release-promote.sh)" --env production --rollback --no-restart --json 2>&1)" || rc=$?
-  if (( PP_JSON )); then
-    printf '%s\n' "$out" >&2
-  else
-    if [[ -n "$out" ]]; then printf '%s\n' "$out" | sed 's/^/    /'; fi
+# pp__snapshot_artifact — 手順 (2) の前に、symlink・previous・dashboard drop-in を控える (読めなければ 1)
+pp__snapshot_artifact() {
+  local link previous
+  link="$(pp__home)/releases/production-current"
+  previous="$(pp__home)/releases/production-previous"
+  PP_PRE_LINK=""
+  PP_PRE_PREVIOUS=""
+  PP_PRE_PREVIOUS_EXISTS=0
+  PP_PRE_DROPIN_BACKUP=""
+  if [[ -L "$link" ]]; then PP_PRE_LINK="$(readlink -- "$link")" || return 1; fi
+  if [[ -f "$previous" ]]; then
+    PP_PRE_PREVIOUS_EXISTS=1
+    PP_PRE_PREVIOUS="$(cat -- "$previous")" || return 1
   fi
-  if (( rc == 0 )); then
-    pp__record_step "artifact-rollback" "true"
-    PP_ARTIFACT_ROLLBACK="ROLLED_BACK"
+  # 前回の昇格で作った drop-in は、復旧で削除せず同じ内容へ戻す (.conf で終わらない名前は systemd が読まない)
+  local dropin
+  dropin="$(pp__dropin_path)"
+  if (( PP_DASHBOARD )) && [[ -f "$dropin" ]]; then
+    cp -p -- "$dropin" "$dropin.bak-$PP_TS" || return 1
+    PP_PRE_DROPIN_BACKUP="$dropin.bak-$PP_TS"
+  fi
+  pp__write_snapshot_file
+}
+
+# pp__write_snapshot_file — 控えを releases/production-pre-promotion.json へ書く (次の昇格まで残す)
+pp__write_snapshot_file() {
+  local releases file tmp
+  releases="$(pp__home)/releases"
+  file="$releases/production-pre-promotion.json"
+  tmp="${file}.tmp.$$"
+  mkdir -p -- "$releases" || return 1
+  if jq -n --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg release "$PP_RELEASE" \
+      --arg link "$PP_PRE_LINK" --arg previous "$PP_PRE_PREVIOUS" --arg backup "$PP_BACKUP" \
+      '{at:$at,release:$release,pre_link:$link,pre_previous:$previous,unit_backup:$backup}' > "$tmp" \
+      && mv -Tf -- "$tmp" "$file"; then
     return 0
   fi
-  if [[ "$out" == *"NO_PREVIOUS"* ]]; then
-    # 初回昇格: 戻し先が無い。新 artifact を指したままにせず symlink を削除する
-    current="$(pp__home)/releases/production-current"
-    if rm -f -- "$current"; then
-      pp__record_step "production-current-remove" "true"
-      PP_ARTIFACT_ROLLBACK="NO_PREVIOUS_REMOVED"
-      pp__log "  previous が無いため production-current を削除しました（初回昇格の巻き戻し）: $current"
-      return 0
+  rm -f -- "$tmp"
+  return 1
+}
+
+# pp__restore_previous_file — production-previous を控えた内容へ戻す
+pp__restore_previous_file() {
+  local previous tmp
+  previous="$(pp__home)/releases/production-previous"
+  if (( ! PP_PRE_PREVIOUS_EXISTS )); then
+    [[ -e "$previous" ]] || return 0
+    rm -f -- "$previous"
+    return
+  fi
+  if [[ -f "$previous" && "$(cat -- "$previous" 2>/dev/null)" == "$PP_PRE_PREVIOUS" ]]; then
+    return 0
+  fi
+  tmp="${previous}.tmp.$$"
+  if printf '%s' "$PP_PRE_PREVIOUS" > "$tmp" && mv -Tf -- "$tmp" "$previous"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+# pp__artifact_rollback — 成果物 symlink と previous を昇格前の状態へ戻す
+#   どの手順まで進んだかではなく、実際の symlink を控えと比べて判断する (中断は手順の途中で起こる)。
+#   previous を読む release-promote --rollback は使わない (手順 (2) が previous を書き換えた後や、
+#   symlink を変える前の中断では、1 つ前の版へ後退するため)。
+#   0: ROLLED_BACK / UNCHANGED / NO_PREVIOUS_REMOVED（初回昇格の symlink を削除）  1: 戻せない
+pp__artifact_rollback() {
+  local link now="" ok=1
+  link="$(pp__home)/releases/production-current"
+  if [[ -L "$link" ]]; then now="$(readlink -- "$link")"; fi
+
+  if [[ -n "$PP_PRE_LINK" ]]; then
+    if [[ -L "$link" && "$now" == "$PP_PRE_LINK" ]]; then
+      PP_ARTIFACT_ROLLBACK="UNCHANGED"
+    elif ln -sfn -- "$PP_PRE_LINK" "${link}.tmp.$$" && mv -Tf -- "${link}.tmp.$$" "$link"; then
+      PP_ARTIFACT_ROLLBACK="ROLLED_BACK"
+      pp__log "  production-current を昇格前の版へ戻しました: $PP_PRE_LINK"
+    else
+      rm -f -- "${link}.tmp.$$"
+      ok=0
     fi
-    pp__record_step "production-current-remove" "false"
-    PP_ARTIFACT_ROLLBACK="REMOVE_FAILED"
-    log_error "production-current を削除できません: $current"
+  elif [[ -L "$link" ]] && (( ! ${PP_UNIT_RESTORED:-1} )); then
+    # 初回昇格で unit を戻せない: 残る unit がこの symlink を参照するため、削除すると次の起動ができない
+    PP_ARTIFACT_ROLLBACK="KEPT"
+    pp__record_step "artifact-rollback" "false"
     return 1
+  elif [[ -L "$link" ]]; then
+    # 初回昇格: 戻し先が無い。新 artifact を指したままにせず symlink を削除する
+    if rm -f -- "$link"; then
+      PP_ARTIFACT_ROLLBACK="NO_PREVIOUS_REMOVED"
+      pp__log "  昇格前に production-current が無いため削除しました（初回昇格の巻き戻し）: $link"
+    else
+      ok=0
+    fi
+  elif [[ -e "$link" ]]; then
+    ok=0
+  else
+    PP_ARTIFACT_ROLLBACK="UNCHANGED"
+  fi
+
+  if (( ok )) && ! pp__restore_previous_file; then ok=0; fi
+
+  if (( ok )); then
+    pp__record_step "artifact-rollback" "true"
+    return 0
   fi
   pp__record_step "artifact-rollback" "false"
   PP_ARTIFACT_ROLLBACK="FAILED"
-  log_warn "成果物の切り戻しに失敗しました (previous が無い場合は正常)"
-  return 0
+  log_error "成果物を昇格前の状態へ戻せません: $link (昇格前の target: ${PP_PRE_LINK:-<なし>})"
+  return 1
 }
 
 pp__record_step() {
@@ -379,8 +476,26 @@ pp__health_ok() {
   return 1
 }
 
-# pp__record_rollback — 台帳に ROLLED_BACK を追記（失敗は警告のみ）
+# pp__restored_target — 実際に昇格前の版へ戻っている場合だけ、その target を返す
+pp__restored_target() {
+  case "$PP_ARTIFACT_ROLLBACK" in
+    ROLLED_BACK|UNCHANGED) printf '%s' "$PP_PRE_LINK" ;;
+  esac
+}
+
+# pp__errors_json — 復旧中の失敗の一覧 (JSON 配列)
+pp__errors_json() {
+  if (( ${#PP_ROLLBACK_ERRORS[@]} == 0 )); then
+    printf '[]'
+    return 0
+  fi
+  jq -cn '$ARGS.positional' --args "${PP_ROLLBACK_ERRORS[@]}"
+}
+
+# pp__record_rollback [result] — 台帳に復旧結果を追記（既定 ROLLED_BACK。失敗は警告のみ）
+#   復旧も失敗した場合は ROLLBACK_FAILED を残し、この昇格の試行が台帳から消えないようにする。
 pp__record_rollback() {
+  local result="${1:-ROLLED_BACK}"
   local releases ledger line
   releases="$(pp__home)/releases"
   ledger="$releases/promotions.jsonl"
@@ -395,10 +510,13 @@ pp__record_rollback() {
   line="$(jq -cn \
     --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg commit "$PP_RELEASE" \
-    --arg result "ROLLED_BACK" \
+    --arg result "$result" \
     --arg unit "$PP_UNIT_NAME" \
-    --arg note "promote-production: ${PP_FAILED_STEP:-unknown} が失敗。artifact=${PP_ARTIFACT_ROLLBACK}; dashboard=${dashboard_note}" \
+    --arg note "promote-production: ${PP_FIRST_FAILED_STEP:-unknown} が失敗。artifact=${PP_ARTIFACT_ROLLBACK}; dashboard=${dashboard_note}" \
     --arg artifact "$PP_ARTIFACT_ROLLBACK" \
+    --arg pre "$PP_PRE_LINK" \
+    --arg restored "$(pp__restored_target)" \
+    --argjson errors "$(pp__errors_json)" \
     --arg dashboard_unit "$PP_DASHBOARD_UNIT" \
     --arg dropin "$PP_DROPIN" \
     --argjson dashboard_enabled "$(if (( PP_DASHBOARD )); then printf true; else printf false; fi)" \
@@ -406,12 +524,13 @@ pp__record_rollback() {
     --argjson dashboard_health_ok "$(if [[ "$PP_DASHBOARD_HEALTH_OK" == "true" ]]; then printf true; else printf false; fi)" \
     --argjson port "$PP_PRODUCTION_PORT" \
     '{at:$at,env:"production",commit:$commit,result:$result,unit:$unit,port:$port,note:$note,
-      artifact_rollback:$artifact,
+      artifact_rollback:$artifact,pre_promotion_target:$pre,restored_target:$restored,
+      rollback_errors:$errors,
       dashboard:{enabled:$dashboard_enabled,unit:$dashboard_unit,dropin:$dropin,
                  dropin_removed:$dashboard_dropin_removed,health_ok:$dashboard_health_ok}}' 2>/dev/null)" \
     || { log_warn "台帳の行を作成できません"; return 0; }
   if printf '%s\n' "$line" >> "$ledger" 2>/dev/null; then
-    pp__log "  台帳に ROLLED_BACK を記録: $ledger"
+    pp__log "  台帳に $result を記録: $ledger"
   else
     log_warn "台帳に追記できません: $ledger"
   fi
@@ -419,101 +538,110 @@ pp__record_rollback() {
 
 # pp__rollback — (3)〜(5) 失敗時の自動復旧。成功で 0、失敗（要人手）で 1
 pp__rollback() {
-  pp__disarm_trap
-  local rc=0 sysctl
+  pp__shield_trap
+  local sysctl
   sysctl="$(pp__systemctl)"
   pp__log ""
   pp__log "== 自動復旧を開始 =="
+  PP_FIRST_FAILED_STEP="$PP_FAILED_STEP"
+  PP_ROLLBACK_ERRORS=()
+  # 1 つ戻せなくても残りを続け、失敗は最後にまとめて返す
 
-  # 1) unit をバックアップから戻す
+  # 1) unit をバックアップから戻す。戻せない場合、コンソールは restart しない
+  #    (定義が不明な unit や、削除した成果物を指す unit を起動すると、稼働中のサービスが止まる)
+  local unit_restored=0
   if [[ -n "$PP_BACKUP" && -f "$PP_BACKUP" ]]; then
     if pp__run_step "unit-restore" cp -p -- "$PP_BACKUP" "$PP_UNIT_PATH"; then
       PP_BACKUP_SHA_AFTER="$(sha256sum -- "$PP_UNIT_PATH" | awk '{print $1}')"
       if [[ "$PP_BACKUP_SHA_AFTER" == "$PP_BACKUP_SHA" ]]; then
+        unit_restored=1
         pp__log "  unit をバックアップから復元しました (sha256=${PP_BACKUP_SHA:0:12}…)"
       else
         # 失敗 step の記録を上書きしないよう、検証結果だけを記録する
         pp__record_step "unit-restore-verify" "false"
-        PP_RESULT="ROLLBACK_FAILED"
-        PP_REASON="復元後の unit の sha256 がバックアップと一致しません"
-        return 1
+        PP_ROLLBACK_ERRORS+=("復元後の unit の sha256 がバックアップと一致しません")
       fi
     else
-      PP_RESULT="ROLLBACK_FAILED"
-      PP_REASON="unit をバックアップから復元できませんでした"
-      return 1
+      PP_ROLLBACK_ERRORS+=("unit をバックアップから復元できませんでした")
     fi
   else
-    PP_RESULT="ROLLBACK_FAILED"
-    PP_REASON="unit のバックアップがありません"
-    return 1
+    PP_ROLLBACK_ERRORS+=("unit のバックアップがありません")
   fi
 
-  # 2) 成果物 symlink を戻す。previous が無い初回昇格では symlink を削除する (H1)
+  # 2) 成果物 symlink を昇格前へ戻す。昇格前に symlink が無い初回昇格では削除する (H1)
+  PP_UNIT_RESTORED="$unit_restored"
   if ! pp__artifact_rollback; then
-    PP_RESULT="ROLLBACK_FAILED"
-    PP_REASON="production-current の削除に失敗しました"
-    return 1
+    if [[ "$PP_ARTIFACT_ROLLBACK" == "KEPT" ]]; then
+      PP_ROLLBACK_ERRORS+=("unit を戻せないため production-current を残しました。unit を戻してから削除してください")
+    else
+      PP_ROLLBACK_ERRORS+=("成果物 (production-current / previous) を昇格前の状態へ戻せませんでした")
+    fi
   fi
 
-  # 2.5) dashboard の drop-in を削除（(3d) を実行した場合のみ）
+  # 2.5) dashboard の drop-in を昇格前の状態へ（昇格前からあれば内容を戻し、無ければ削除）
   if (( PP_DASHBOARD )); then
     local dropin
     dropin="$(pp__dropin_path)"
-    if [[ -e "$dropin" ]]; then
-      if ! pp__run_step "dashboard-dropin-remove" rm -f -- "$dropin"; then
-        PP_RESULT="ROLLBACK_FAILED"
-        PP_REASON="dashboard の drop-in を削除できませんでした: $dropin"
-        return 1
+    if [[ -n "$PP_PRE_DROPIN_BACKUP" ]]; then
+      if ! pp__run_step "dashboard-dropin-restore" cp -p -- "$PP_PRE_DROPIN_BACKUP" "$dropin"; then
+        PP_ROLLBACK_ERRORS+=("dashboard の drop-in を昇格前の内容へ戻せませんでした: $dropin")
       fi
-      PP_DASHBOARD_DROPIN_REMOVED="true"
+    elif [[ -e "$dropin" ]]; then
+      if pp__run_step "dashboard-dropin-remove" rm -f -- "$dropin"; then
+        PP_DASHBOARD_DROPIN_REMOVED="true"
+      else
+        PP_ROLLBACK_ERRORS+=("dashboard の drop-in を削除できませんでした: $dropin")
+      fi
     else
       pp__record_step "dashboard-dropin-remove" "true"
       PP_DASHBOARD_DROPIN_REMOVED="true"
     fi
   fi
 
-  # 3) daemon-reload + restart
+  # 3) daemon-reload (何も restart しない。drop-in の反映にも必要)
+  #    失敗した場合、systemd は昇格後の定義を読み込んだままなので、どの unit も restart しない
+  local reloaded=1
   if ! pp__run_step "daemon-reload" "$sysctl" --user daemon-reload; then
-    PP_RESULT="ROLLBACK_FAILED"
-    PP_REASON="daemon-reload に失敗しました"
-    return 1
-  fi
-  if ! pp__run_step "restart" "$sysctl" --user restart "$PP_UNIT_NAME"; then
-    PP_RESULT="ROLLBACK_FAILED"
-    PP_REASON="unit の restart に失敗しました"
-    return 1
+    reloaded=0
+    PP_ROLLBACK_ERRORS+=("daemon-reload に失敗しました。読み込み済みの定義が古いため restart しません")
   fi
 
-  # 4) health 確認
-  local body=""
-  if pp__health_ok; then
-    pp__record_step "health" "true"
-    pp__log "  health: OK (127.0.0.1:${PP_PRODUCTION_PORT}/api/health ok:true)"
-  else
-    pp__record_step "health" "false"
-    PP_RESULT="ROLLBACK_FAILED"
-    PP_REASON="復旧後の health が ok:true になりませんでした"
-    return 1
-  fi
-
-  # 5) dashboard を元の unit 定義で restart し、3737 の health を確認
-  if (( PP_DASHBOARD )); then
-    if ! pp__run_step "dashboard-restart" "$(pp__systemctl)" --user restart "$PP_DASHBOARD_UNIT"; then
-      PP_RESULT="ROLLBACK_FAILED"
-      PP_REASON="dashboard の restart に失敗しました"
-      return 1
+  # 4) コンソールの restart と health 確認
+  if (( unit_restored && reloaded )); then
+    if ! pp__run_step "restart" "$sysctl" --user restart "$PP_UNIT_NAME"; then
+      PP_ROLLBACK_ERRORS+=("unit の restart に失敗しました")
     fi
-    if pp__dashboard_health_ok; then
+    if pp__health_ok; then
+      pp__record_step "health" "true"
+      pp__log "  health: OK (127.0.0.1:${PP_PRODUCTION_PORT}/api/health ok:true)"
+    else
+      pp__record_step "health" "false"
+      PP_ROLLBACK_ERRORS+=("復旧後の health が ok:true になりませんでした")
+    fi
+  else
+    pp__log "  unit を戻せないか daemon-reload に失敗したため、コンソールは restart しません (稼働中のプロセスを残します)"
+  fi
+
+  # 5) dashboard を restart し、3737 の health を確認
+  if (( PP_DASHBOARD && reloaded )); then
+    if ! pp__run_step "dashboard-restart" "$sysctl" --user restart "$PP_DASHBOARD_UNIT"; then
+      PP_ROLLBACK_ERRORS+=("dashboard の restart に失敗しました")
+    elif pp__dashboard_health_ok; then
       pp__record_step "dashboard-health" "true"
       PP_DASHBOARD_HEALTH_OK="true"
       pp__log "  dashboard health: OK (127.0.0.1:${PP_DASHBOARD_PORT}/api/health status=ok)"
     else
       pp__record_step "dashboard-health" "false"
-      PP_RESULT="ROLLBACK_FAILED"
-      PP_REASON="復旧後の dashboard health (3737) が status=ok になりませんでした"
-      return 1
+      PP_ROLLBACK_ERRORS+=("復旧後の dashboard health (3737) が status=ok になりませんでした")
     fi
+  fi
+
+  if (( ${#PP_ROLLBACK_ERRORS[@]} > 0 )); then
+    PP_RESULT="ROLLBACK_FAILED"
+    PP_REASON="${PP_ROLLBACK_ERRORS[0]}"
+    local e
+    for e in "${PP_ROLLBACK_ERRORS[@]}"; do log_error "復旧の失敗: $e"; done
+    return 1
   fi
 
   PP_ROLLED_BACK="true"
@@ -557,7 +685,7 @@ pp__print_plan() {
   fi
   printf '    (4) %s --env production --release %s --json\n' "$(pp__bin release-promote.sh)" "$rel"
   printf '    (5) %s --env production --json\n' "$(pp__bin post-deploy-smoke.sh)"
-  printf '  失敗時 (3)〜(5): unit をバックアップへ戻す → symlink を --rollback → dashboard drop-in を削除 → daemon-reload → restart → health 確認\n'
+  printf '  失敗時 (3)〜(5): unit をバックアップへ戻す → symlink と previous を昇格前へ戻す → dashboard drop-in を昇格前へ戻す → daemon-reload → restart → health 確認\n'
   printf '  exit: 0 成功 / 1 失敗（復旧済み） / 2 引数 / 3 確認待ち / 4 復旧も失敗\n'
 }
 
@@ -598,13 +726,15 @@ pp__json_line() {
     --argjson dashboard_enabled "$(if (( PP_DASHBOARD )); then printf true; else printf false; fi)" \
     --arg dashboard_unit "$PP_DASHBOARD_UNIT" \
     --arg artifact_rollback "$PP_ARTIFACT_ROLLBACK" \
+    --arg pre "$PP_PRE_LINK" \
+    --argjson errors "$(pp__errors_json)" \
     --arg dropin "$PP_DROPIN" \
     --argjson dashboard_port "$PP_DASHBOARD_PORT" \
     '{ok:$ok, release:$release, steps:$steps, rolled_back:$rolled_back,
       backup:$backup, result:$result, failed_step:$failed_step,
       reason:(if $reason == "" then null else $reason end),
       unit:$unit, home:$home, port:$port,
-      artifact_rollback:$artifact_rollback,
+      artifact_rollback:$artifact_rollback, pre_promotion_target:$pre, rollback_errors:$errors,
       dashboard:{enabled:$dashboard_enabled, unit:$dashboard_unit, dropin:$dropin, port:$dashboard_port}}'
 }
 
@@ -779,13 +909,37 @@ main() {
   PP_BACKUP_SHA="$(sha256sum -- "$PP_BACKUP" | awk '{print $1}')"
   pp__log "  (1) unit バックアップ: $PP_BACKUP (sha256=${PP_BACKUP_SHA:0:12}…)"
 
+  if ! pp__snapshot_artifact; then
+    pp__record_step "snapshot" "false"
+    PP_FAILED_STEP="snapshot"
+    PP_RESULT="ABORTED"
+    PP_REASON="昇格前の状態を控えられません（何も変更していません）"
+    pp__log "中止: $PP_REASON"
+    if (( PP_JSON )); then pp__json_line "false" "ABORTED" "$PP_REASON"; fi
+    return 1
+  fi
+
   # ここから (5) 完了までは、中断されても必ず自動復旧する (H2)
   pp__arm_trap
 
   # (2) symlink 準備 (--no-restart)
+  # 台帳の PROMOTED は手順 (4) の本実行が 1 行だけ残す (二重記録の防止)
   if ! pp__run_step "symlink-prep" \
+    env CCSU_PROMOTE_SKIP_PROMOTED_LEDGER=1 \
     bash "$(pp__bin release-promote.sh)" --env production --release "$PP_RELEASE" --no-restart --json; then
-    pp__disarm_trap
+    pp__shield_trap
+    # release-promote は失敗しても previous を書き換えていることがあるため、控えた状態へ戻す
+    local first_failed="$PP_FAILED_STEP"
+    if ! pp__artifact_rollback; then
+      PP_FIRST_FAILED_STEP="$first_failed"
+      PP_RESULT="ROLLBACK_FAILED"
+      PP_REASON="symlink 準備に失敗し、昇格前の状態へも戻せませんでした（unit は未変更）"
+      PP_ROLLBACK_ERRORS+=("成果物 (production-current / previous) を昇格前の状態へ戻せませんでした")
+      pp__record_rollback "ROLLBACK_FAILED"
+      pp__log "== $PP_REASON =="
+      if (( PP_JSON )); then pp__json_line "false" "ROLLBACK_FAILED" "$PP_REASON"; fi
+      return 4
+    fi
     PP_RESULT="ABORTED"
     PP_REASON="symlink 準備に失敗しました（unit は未変更）"
     pp__log "中止: $PP_REASON"
@@ -846,6 +1000,7 @@ main() {
     return 1
   fi
 
+  pp__record_rollback "ROLLBACK_FAILED"
   pp__log "== 自動復旧に失敗しました。人手で §5 を実行してください: $PP_REASON =="
   if (( PP_JSON )); then pp__json_line "false" "ROLLBACK_FAILED" "$PP_REASON"; fi
   return 4

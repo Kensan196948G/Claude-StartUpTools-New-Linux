@@ -85,6 +85,15 @@ esac
   export CORE_HC_SYSTEMCTL="$STUB_BIN/systemctl"
   export CORE_HC_CURL="$STUB_BIN/curl"
   SCRIPT="$REPO_ROOT/bin/core-healthcheck.sh"
+
+  # 既定の ExecStart（interpreter 実在チェック用）。存在する bash を指す。
+  local _bash_bin
+  _bash_bin="$(command -v bash)"
+  for _u in claudeos-web-startup.service claude-startuptools-dashboard.service \
+    claudeos-web-startup-stg.service claude-startuptools-dashboard-stg.service \
+    claude-startuptools-ttyd.service; do
+    set_unit_state "$_u" ExecStart "{ path=$_bash_bin ; argv[]=bash ; ignore_errors=no ; }"
+  done
 }
 
 teardown() { _bats_common_teardown; }
@@ -113,7 +122,16 @@ teardown() { _bats_common_teardown; }
   [ "$status" -eq 0 ]
   [[ "$output" == *'"ok":true'* ]]
   [[ "$output" == *'"failed":0'* ]]
-  [[ "$output" == *'"checks":17'* ]]
+  [[ "$output" == *'"warnings":0'* ]]
+  [[ "$output" == *'"checks":22'* ]]
+}
+
+@test "interpreter が無ければ FAIL (exit 1) — 203/EXEC の再現" {
+  set_unit_state claudeos-web-startup.service ExecStart \
+    '{ path=/nonexistent/node ; argv[]=node ; ignore_errors=no ; }'
+  run bash "$SCRIPT" --json --no-state
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"203/EXEC"* ]]
 }
 
 @test "unit が落ちていれば FAIL (exit 1)" {
