@@ -73,6 +73,7 @@ sb__targets() {
 $REPO_ROOT/state.json|state.json|0644
 $REPO_ROOT/config/config.json|config.json|0600
 $SB_HOME/releases/promotions.jsonl|promotions.jsonl|0600
+${DSH_HOME:-$HOME/.dsh}/dsh-qa/data.json|dsh-qa-data.json|0600
 EOF
 }
 

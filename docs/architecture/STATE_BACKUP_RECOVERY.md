@@ -1,7 +1,7 @@
 # ClaudeOS 状態データの退避と復元（実測 2026-12-10）
 
-対象: `state.json` / `config/config.json` / `releases/promotions.jsonl`。
-いずれも **`.gitignore` 対象**で、Git からは復元できない。2026-11-28 の障害では
+対象: `state.json` / `config/config.json` / `releases/promotions.jsonl` / 品質ワークベンチの `data.json`。
+いずれも **`.gitignore` 対象**（または Git 管理外）で、Git からは復元できない。2026-11-28 の障害では
 「落ちたこと」だけでなく「**戻せない状態**」が最大の弱点だった。
 
 ## 0. 前提
@@ -11,6 +11,7 @@
 | `<repo>/state.json` | 実行状態（デプロイ準備・保守モード等） | 0644 | 管理外 |
 | `<repo>/config/config.json` | 実機設定（API キー等を含む） | 0600 | 管理外 |
 | `$CLAUDEOS_HOME/releases/promotions.jsonl` | 昇格・切戻しの台帳 | 0600 | 管理外 |
+| `$DSH_HOME/dsh-qa/data.json` | 品質ワークベンチの業務データ（約 2.1 MB） | 0600 | 管理外 |
 
 退避先: `$CLAUDEOS_HOME/backups/state/`（`CLAUDEOS_HOME` 未指定なら `~/.claudeos`）
 
