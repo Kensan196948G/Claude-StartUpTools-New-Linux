@@ -135,6 +135,10 @@ scripts/claudeos-back/
 *.jpg
 .playwright-mcp/
 
+# 資格情報を含み得るローカル控え（誤コミット防止。値は置かない）
+# 2026-12-10: 平文トークンを含む控えを検出したため、名前でも塞ぐ
+docs/GH-Claude.txt
+
 # README 用の図・スクリーンショット・デモ動画は追跡する（docs/assets 配下のみ例外）
 !docs/assets/**/*.png
 !docs/assets/**/*.jpg
