@@ -145,8 +145,31 @@ bin/core-healthcheck-timer.sh --unregister
 | 5 | 本番 console と dashboard の commit 一致 | WARN |
 | 6 | 昇格台帳の最終行が読める | WARN |
 
-既定は**読み取り専用で、自動再起動しない**。自動復旧を有効にする場合は unit の `ExecStart` に
-`--restart-if-down` を足す（本番影響を理解したうえで人間が判断する）。
+### 3-5. 自動復旧と暴走抑止（有効化済み）
+
+監視 timer は **自動復旧あり**で登録している（`--restart-if-down`）。
+
+```bash
+bin/core-healthcheck-timer.sh --register --restart-if-down
+```
+
+- 落ちている unit を timer が `systemctl --user restart` する。
+- 復帰できた場合は **WARN**（落ちていた事実は残す）で、timer 自体は成功扱い。
+- 復帰できない場合のみ **FAIL**（exit 1）。
+- 既定（フラグ無し）は読み取り専用。自動復旧を止めたいときはフラグ無しで再登録する。
+
+暴走抑止は unit 側の `StartLimitIntervalSec` / `StartLimitBurst` で行う（既定 300 秒 / 5 回）。
+未設定だと既定の 10 秒 5 回に達するまで `RestartSec=3` で回り続け、今回の 1,207 回になった。
+
+- 新規登録: `bin/web-startup-service.sh` / `bin/dashboard-service.sh` が unit に埋め込む
+  （`CCSU_START_LIMIT_INTERVAL` / `CCSU_START_LIMIT_BURST` で上書き可）。
+- 既存 unit: 次の drop-in で適用済み（再登録すれば base unit に移る）。
+  `~/.config/systemd/user/<unit>.d/50-startlimit.conf`
+
+```bash
+systemctl --user show claudeos-web-startup.service -p StartLimitIntervalUSec,StartLimitBurst --value
+# 5min / 5
+```
 
 `--json` の最終行は `{"ok":bool,"checks":N,"passed":N,"failed":N,"warnings":N,"results":[...]}`。
 状態は `$CLAUDEOS_HOME/health/core-healthcheck.json` に残る（`--no-state` で無効化）。
@@ -373,8 +396,9 @@ bash scripts/release/post-deploy-smoke.sh --env production --json
 
 ### 7-6. 残る課題（未解決・要判断）
 
-- **自動復旧は未導入**。検知して記録するだけで、落ちた unit を自動では起こさない。
-- **StartLimit 未設定**。同種の失敗では 3〜4 秒間隔の再起動ループが続く。`StartLimitIntervalSec` /
-  `StartLimitBurst` の設定は unit 変更（要承認）。
+- ~~自動復旧は未導入~~ → **2026-12-10 に有効化**（§3-5・`--restart-if-down`）。
+- ~~StartLimit 未設定~~ → **2026-12-10 に設定**（§3-5・300 秒 / 5 回。既存 unit は drop-in）。
 - **ClaudeOS 自身のバックアップ不在**。`state.json` の退避手順が無い（`POSTGRESQL_BACKUP_RECOVERY.md`
   はプロジェクト DB 用）。
+- **自動復旧の限界**: timer は 5 分間隔なので、落ちてから最大 5 分は停止が続く。即時性が必要なら
+  `Restart=` と `StartLimit` の組み合わせで unit 側に任せる（現在は 5 回で停止する設計）。

@@ -35,6 +35,13 @@ setup() {
   # systemctl スタブ: $TEST_TEMP/unit-state/<unit>.<property> があればそれを返す
   make_stub_bin systemctl '
 echo "systemctl $*" >>"$CALLS"
+# restart されたら active/running へ遷移させる（自己修復の成功経路を再現する）
+if [ "${1:-}" = "--user" ] && [ "${2:-}" = "restart" ]; then
+  unit="${3:-}"
+  printf "active\n"  > "'"$TEST_TEMP"'/unit-state/$unit.ActiveState"
+  printf "running\n" > "'"$TEST_TEMP"'/unit-state/$unit.SubState"
+  exit 0
+fi
 if [ "${1:-}" = "--user" ] && [ "${2:-}" = "show" ]; then
   unit="${3:-}"
   shift 3 || true
@@ -177,6 +184,16 @@ teardown() { _bats_common_teardown; }
   set_unit_state claudeos-web-startup.service SubState dead
   run bash "$SCRIPT" --no-state --restart-if-down
   grep -q -- "--user restart claudeos-web-startup.service" "$CALLS"
+}
+
+@test "--restart-if-down で復帰したら WARN 扱いで exit 0（自己修復は失敗にしない）" {
+  set_unit_state claudeos-web-startup.service ActiveState inactive
+  set_unit_state claudeos-web-startup.service SubState dead
+  run bash "$SCRIPT" --json --no-state --restart-if-down
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"restart して復帰"* ]]
+  [[ "$output" == *'"failed":0'* ]]
+  [[ "$output" == *'"warnings":1'* ]]
 }
 
 @test "--no-state では状態ファイルを書かない" {

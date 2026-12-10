@@ -200,21 +200,23 @@ for entry in "${CORE_UNITS[@]}"; do
 
   if [[ "$active" == "active" && "$sub" == "running" ]]; then
     hc__record PASS "unit:$unit" "$label は active/running"
+  elif [[ "$RESTART_IF_DOWN" -eq 1 ]]; then
+    # 自動復旧を試みる。成功したら WARN（=落ちていた事実は残すが運行は成功）、
+    # 失敗したら FAIL。FAIL のままにすると自己修復した回でも timer が failed になる。
+    if "$SYSTEMCTL" --user restart "$unit" 2>/dev/null; then
+      log_info "restart を実行しました: $unit"
+      sleep 2
+      if [[ "$(hc__unit_field "$unit" ActiveState)" == "active" ]]; then
+        hc__record WARN "unit:$unit" \
+          "$label が ${active:-unknown}/${sub:-unknown} だったため restart して復帰"
+      else
+        hc__record FAIL "unit:$unit" "$label を restart しても復帰しません"
+      fi
+    else
+      hc__record FAIL "unit:$unit" "$label の restart に失敗（${active:-unknown}/${sub:-unknown}）"
+    fi
   else
     hc__record FAIL "unit:$unit" "$label が ${active:-unknown}/${sub:-unknown}（落ちています）"
-    if [[ "$RESTART_IF_DOWN" -eq 1 ]]; then
-      if "$SYSTEMCTL" --user restart "$unit" 2>/dev/null; then
-        log_info "restart を実行しました: $unit"
-        sleep 2
-        if [[ "$(hc__unit_field "$unit" ActiveState)" == "active" ]]; then
-          hc__record PASS "unit-restart:$unit" "$label を restart して復帰"
-        else
-          hc__record FAIL "unit-restart:$unit" "$label を restart しても復帰しません"
-        fi
-      else
-        hc__record FAIL "unit-restart:$unit" "$label の restart に失敗"
-      fi
-    fi
   fi
 
   if [[ "$enabled" == "enabled" ]]; then
