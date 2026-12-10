@@ -1,0 +1,90 @@
+# ClaudeOS 状態データの退避と復元（実測 2026-12-10）
+
+対象: `state.json` / `config/config.json` / `releases/promotions.jsonl`。
+いずれも **`.gitignore` 対象**で、Git からは復元できない。2026-11-28 の障害では
+「落ちたこと」だけでなく「**戻せない状態**」が最大の弱点だった。
+
+## 0. 前提
+
+| ファイル | 役割 | モード | Git |
+|---|---|---|---|
+| `<repo>/state.json` | 実行状態（デプロイ準備・保守モード等） | 0644 | 管理外 |
+| `<repo>/config/config.json` | 実機設定（API キー等を含む） | 0600 | 管理外 |
+| `$CLAUDEOS_HOME/releases/promotions.jsonl` | 昇格・切戻しの台帳 | 0600 | 管理外 |
+
+退避先: `$CLAUDEOS_HOME/backups/state/`（`CLAUDEOS_HOME` 未指定なら `~/.claudeos`）
+
+## 1. 手動で退避する
+
+```bash
+bash bin/state-backup.sh backup --json
+bash bin/state-backup.sh list            # 新しい順・鮮度・sha256 先頭 12 桁
+```
+
+- 生成物: `claudeos-state-<UTC>.tar.gz` と `.sha256`、鮮度用の `last-backup.json`
+- アーカイブ内は **連番ファイル + `manifest.json`**。絶対パスを持たない（復元時の path traversal を排除）
+- `--keep N` で保持世代（既定 14 / `0` は削除しない）
+
+実測（2026-12-10 13:17 JST、サンドボックスでの経路検証）:
+
+```
+✅ 退避しました: .../claudeos-state-20261210T041703Z.tar.gz（2 ファイル / sha256=9a337e2448de…）
+✅ アーカイブの sha256 が一致
+✅ f1 の sha256 が一致 / f2 の sha256 が一致
+✅ 復元しました: state.json -> <repo>/state.json
+✅ 復元しました: config.json -> <repo>/config/config.json
+RESTORE OK (内容一致・モード保持)
+```
+
+## 2. 検証する（復元前に必ず）
+
+```bash
+bash bin/state-backup.sh verify --from <archive.tar.gz> --json
+```
+
+`.sha256` と manifest の全エントリを独立に再計算する。1 つでも不一致なら exit 1。
+
+## 3. 復元する
+
+```bash
+bash bin/state-backup.sh restore --from <archive.tar.gz> [--dry-run] [--no-safety] [--json]
+```
+
+安全弁:
+
+1. まず `verify` と同じ検証を行い、**失敗したら復元しない**
+2. 既定で**復元前の現状を自動退避**する（`--no-safety` で省略可）
+3. manifest の `original` が既知の 3 対象と**完全一致**するものだけを書く（未知のパスは中止）
+4. 書き込みは同一ディレクトリ内の一時ファイル + `mv`（原子的）。モードは manifest の値を適用
+
+`--dry-run` は対象の対応表だけを表示し、一切書き込まない。
+
+## 4. 定期実行（systemd --user timer）
+
+```bash
+bash bin/state-backup-timer.sh --register            # 日次 03:30 / keep=14
+bash bin/state-backup-timer.sh --status
+bash bin/state-backup-timer.sh --unregister
+```
+
+生成 unit: `claudeos-state-backup.service` / `claudeos-state-backup.timer`
+
+- `Persistent=true` のため、停止していた日の分は起動後に 1 回補完される
+- 実行するのは `bin/state-backup.sh backup --keep N --json` のみ（読み取り元は既存ファイル）
+- unit の `ExecStart` が `state-backup.sh backup` を呼ぶことを生成時に自己検査する
+
+## 5. 障害時の判断
+
+| 状況 | 操作 |
+|---|---|
+| state.json を壊した | `restore --from <直近>` |
+| config.json を壊した | `restore --from <直近>`（復元前退避が自動で残る） |
+| 退避が古い／無い | `list` で鮮度を確認 → `backup` を実行 → timer の登録状態を `--status` で確認 |
+| アーカイブが壊れている | `verify` が exit 1 → 別世代を選ぶ（`list` で新しい順に試す） |
+
+## 6. 既知の制約
+
+- 退避は**同一ホスト上**。ディスク障害では両方失われる。外部退避（別ディスク・別ホスト）は未整備。
+- `config/config.json` には秘密が含まれ得るため、アーカイブは 0600、退避ディレクトリは 0700。
+- 復元はファイル単位の置き換えであり、稼働中プロセスの再起動は行わない。
+  反映には `systemctl --user restart claudeos-web-startup.service` 等が別途必要（runbook 参照）。
